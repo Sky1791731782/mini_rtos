@@ -7,6 +7,8 @@ static void rtos_delay_insert(rtos_tcb_t *tcb);
 static rtos_tcb_t *rtos_delay_pop(void);
 void rtos_ready_insert(rtos_tcb_t *tcb);
 void rtos_ready_remove(rtos_tcb_t *tcb);
+static uint32_t rtos_enter_critical(void);
+static void rtos_exit_critical(uint32_t primask);
 
 #define RTOS_MAX_TASKS 3U
 
@@ -23,6 +25,17 @@ rtos_tcb_t * volatile rtos_current_tcb = NULL;
 rtos_tcb_t * volatile rtos_next_tcb = NULL;
 static rtos_tcb_t rtos_idle_tcb;
 
+static uint32_t rtos_enter_critical(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    return primask;
+}
+
+static void rtos_exit_critical(uint32_t primask)
+{
+    __set_PRIMASK(primask);
+}
 static int rtos_task_register(rtos_tcb_t *tcb)
 {
     if (tcb == NULL || tcb->sp == NULL)
@@ -74,8 +87,7 @@ void rtos_delay(uint32_t ticks)
     if(ticks == 0) return;
     if (ticks > INT32_MAX) return;
     // 2. 进入临界区
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
+    uint32_t primask = rtos_enter_critical();
     // 3. 记录当前任务的 delay_start 和 delay_ticks
     rtos_current_tcb->delay_start = rtos_tick_count;
     rtos_current_tcb->delay_ticks = ticks;
@@ -87,7 +99,7 @@ void rtos_delay(uint32_t ticks)
     // 6. 调用 rtos_yield() 请求任务切换
     rtos_yield();
     // 7. 退出临界区
-    __set_PRIMASK(primask);
+    rtos_exit_critical(primask);
 }
 
 static void rtos_delay_check(void)
@@ -487,3 +499,118 @@ static rtos_tcb_t *rtos_delay_pop(void)
     return head;
 }
 
+static void rtos_sem_wait_insert(rtos_sem_t *sem,
+                                 rtos_tcb_t *tcb)
+{
+    if(sem == NULL || tcb == NULL) return;
+    rtos_tcb_t *prev = NULL;
+    rtos_tcb_t *current = sem->wait_head;
+    while (current != NULL)
+    {
+        /* code */
+        if(current->priority > tcb->priority)
+        {
+            break;
+        }
+        prev = current;
+        current = current->next;
+    }
+
+    if(prev == NULL)
+    {
+        tcb->next = current;
+        sem->wait_head = tcb;
+    }
+    else
+    {
+        tcb->next = current;
+        prev->next = tcb;
+    }
+    
+    if(current == NULL)
+    {
+        sem->wait_tail = tcb;
+        tcb->next = NULL;
+    }
+    
+    return;
+}
+
+static rtos_tcb_t *rtos_sem_wait_pop(rtos_sem_t *sem)
+{
+    if(sem == NULL || sem->wait_head == NULL) return NULL;
+
+    rtos_tcb_t *wait_head = sem->wait_head;
+    sem->wait_head = wait_head->next;
+
+    if(sem->wait_head == NULL)
+    {
+        sem->wait_tail = NULL;
+    }
+
+    wait_head->next = NULL;
+
+    return wait_head;
+}
+
+int rtos_sem_init(rtos_sem_t *sem,
+                  uint32_t initial_count,
+                  uint32_t max_count)
+{
+    if(sem == NULL || max_count == 0 || initial_count > max_count) return -1;
+    
+    sem->count = initial_count;
+    sem->max_count = max_count;
+    sem->wait_head = NULL;
+    sem->wait_tail = NULL;
+
+    return 0;
+}
+
+int rtos_sem_take(rtos_sem_t *sem)
+{
+    if(sem == NULL) return -1;
+    uint32_t primask = rtos_enter_critical();
+    
+    if(sem->count > 0)
+    {
+        sem->count--;
+    }
+    else
+    {
+        rtos_current_tcb->state = RTOS_TASK_BLOCKED;
+        rtos_ready_remove(rtos_current_tcb);
+        rtos_sem_wait_insert(sem, rtos_current_tcb);
+        rtos_yield();
+    }
+
+    rtos_exit_critical(primask);
+    return 0;
+}
+
+int rtos_sem_give(rtos_sem_t *sem)
+{
+    
+    if(sem == NULL) 
+        return -1;
+    int ret = 0;
+    uint32_t primask = rtos_enter_critical();
+    if(sem->wait_head != NULL)
+    {
+        rtos_tcb_t *tcb = rtos_sem_wait_pop(sem);
+        tcb->state = RTOS_TASK_READY;
+        rtos_ready_insert(tcb);
+        ret = 0;
+    }else if(sem->count == sem->max_count) 
+    {
+        ret = -2;
+    }else
+    {
+        sem->count++;
+    }
+    
+
+    rtos_exit_critical(primask);
+
+    return ret;
+}

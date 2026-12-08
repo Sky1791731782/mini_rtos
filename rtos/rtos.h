@@ -26,6 +26,16 @@ typedef struct
     rtos_tcb_t *tail;
 } rtos_ready_queue_t;
 
+typedef struct
+{
+    uint32_t count;
+    uint32_t max_count;
+
+    rtos_tcb_t *wait_head;
+    rtos_tcb_t *wait_tail;
+
+} rtos_sem_t;
+
 uint32_t *rtos_stack_init(
     uint32_t *stack_top,
     void (*entry)(void *),
@@ -53,5 +63,9 @@ void rtos_yield(void);
 void rtos_tick_handler(void);
 
 uint32_t rtos_get_tick(void);
+
+int rtos_sem_take(rtos_sem_t *sem);
+
+int rtos_sem_give(rtos_sem_t *sem);
 
 #endif
