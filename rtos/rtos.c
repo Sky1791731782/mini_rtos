@@ -3,6 +3,8 @@
 #include "rtos.h"
 
 static void rtos_idle_task(void *arg);
+static void rtos_delay_insert(rtos_tcb_t *tcb);
+static rtos_tcb_t *rtos_delay_pop(void);
 void rtos_ready_insert(rtos_tcb_t *tcb);
 void rtos_ready_remove(rtos_tcb_t *tcb);
 
@@ -11,6 +13,7 @@ void rtos_ready_remove(rtos_tcb_t *tcb);
 static rtos_tcb_t *rtos_task_list[RTOS_MAX_TASKS];
 static uint32_t idle_stack[128] __attribute__((aligned(8)));
 static rtos_ready_queue_t rtos_ready_queues[32] = {0};
+static rtos_tcb_t *rtos_delay_list = NULL;
 static uint32_t rtos_task_count = 0U;
 
 static volatile uint32_t rtos_tick_count = 0;
@@ -69,6 +72,7 @@ void rtos_delay(uint32_t ticks)
 {
     // 1. 如果 ticks 为 0，直接返回
     if(ticks == 0) return;
+    if (ticks > INT32_MAX) return;
     // 2. 进入临界区
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
@@ -79,6 +83,7 @@ void rtos_delay(uint32_t ticks)
     rtos_current_tcb->state = RTOS_TASK_BLOCKED;
     // 5. 将当前任务从就绪队列删除
     rtos_ready_remove(rtos_current_tcb);
+    rtos_delay_insert(rtos_current_tcb);
     // 6. 调用 rtos_yield() 请求任务切换
     rtos_yield();
     // 7. 退出临界区
@@ -87,22 +92,20 @@ void rtos_delay(uint32_t ticks)
 
 static void rtos_delay_check(void)
 {
-    // 1. 遍历 rtos_task_list
-    for(int i=0; i<rtos_task_count; i++)
+    while(rtos_delay_list != NULL)
     {
-        rtos_tcb_t *p = rtos_task_list[i];
-        rtos_task_state_t state = p->state;
+         rtos_tcb_t *p = rtos_delay_list;
         /* code */
-        if(state != RTOS_TASK_BLOCKED)
+         if ((uint32_t)(rtos_tick_count - p->delay_start)
+            < p->delay_ticks)
         {
-            continue;
+            return;
         }
-        if((uint32_t)(rtos_tick_count - p->delay_start) >= p->delay_ticks)
-        {
-            p->state = RTOS_TASK_READY;
-            rtos_ready_insert(p);
-        }
+        p = rtos_delay_pop();
+        p->state = RTOS_TASK_READY;
+        rtos_ready_insert(p);
     }
+   
     return;
 }
 
@@ -435,5 +438,52 @@ void rtos_schedule(void)
         rtos_ready_rotate(hpriority);   
     }
     rtos_next_tcb = queue->head;
+}
+
+static void rtos_delay_insert(rtos_tcb_t *tcb)
+{
+    if(tcb == NULL) return;
+
+    rtos_tcb_t *prev = NULL;
+    rtos_tcb_t *current = rtos_delay_list;
+    uint32_t new_deadline = tcb->delay_start+tcb->delay_ticks;
+    uint32_t current_deadline;
+    while (current != NULL)
+    {
+        /* code */
+        current_deadline = current->delay_start + current->delay_ticks;
+        if((int32_t)(current_deadline - new_deadline) > 0)
+            break;
+        
+        prev = current;
+        current = current->next;
+
+    }
+
+    if(prev == NULL) 
+    {
+        tcb->next = current;
+        rtos_delay_list = tcb;
+    }
+    else
+    {
+        tcb->next = current;
+        prev->next = tcb;
+    }
+    
+}
+
+static rtos_tcb_t *rtos_delay_pop(void)
+{
+    // 1. 如果链表为空，返回 NULL
+    if(rtos_delay_list == NULL) return NULL;
+    // 2. 保存原来的头节点
+    rtos_tcb_t *head = rtos_delay_list;
+    // 3. 更新链表头指针
+    rtos_delay_list = head->next;
+    // 4. 清除被删除节点的 next
+    head->next = NULL;
+    // 5. 返回被删除的节点
+    return head;
 }
 
